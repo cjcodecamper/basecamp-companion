@@ -356,7 +356,7 @@ final class Snapshot
         return new Snapshot(name, output.toString(), "quests.json");
     }
 
-    // Read a single tile only for a permitted snapshot. Never export world number,
+    // Read a single tile only on a manual request. Never export world number,
     // nearby players, scene data, movement history or a point in a PvP area.
     static Snapshot location(BooleanSupplier active, String allowed, String current, Instant time, Client client, Player player)
     {

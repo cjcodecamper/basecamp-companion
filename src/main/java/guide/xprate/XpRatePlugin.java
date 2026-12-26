@@ -63,7 +63,7 @@ import org.slf4j.LoggerFactory;
 @PluginDescriptor(
     name = "Basecamp Companion",
     internalName = "basecamp-companion",
-    description = "Opt in to local character progress, worn equipment, bank and map exports.",
+    description = "Save progress and bank data locally on a schedule and map pins by hotkey only.",
     tags = {"experience", "training", "export", "bank", "session", "equipment", "quests", "map"}
 )
 @PluginDependency(XpTrackerPlugin.class)
@@ -73,7 +73,6 @@ public final class XpRatePlugin extends Plugin
     private static final long MANUAL_INTERVAL = TimeUnit.MINUTES.toNanos(1);
     private static final long AUTO_INTERVAL = TimeUnit.HOURS.toNanos(1);
     private static final long WARMUP = TimeUnit.SECONDS.toNanos(10);
-    private static final long MAP_INTERVAL = TimeUnit.SECONDS.toNanos(90);
     private static final long REQUEST_LIMIT = TimeUnit.SECONDS.toNanos(5);
     private static final int POTION_STORE_TAB = 15;
     // The same display name can belong to a different save on temporary
@@ -107,6 +106,7 @@ public final class XpRatePlugin extends Plugin
     private long autoFrom;
     private long matchedFrom;
     private Long lastAutoAttempt;
+    private Long lastBankAttempt;
     private volatile Long lastProgressSave;
     // The client reads only while writing is false. The single worker publishes
     // successful saves before clearing writing. A partial batch can retry just
@@ -213,7 +213,7 @@ public final class XpRatePlugin extends Plugin
     {
         long area = mapEpoch.get();
         long pressed = clock.getAsLong();
-        clientThread.invokeLater(() -> requestMap(token, area, pressed, true));
+        clientThread.invokeLater(() -> requestMap(token, area, pressed));
     });
 
     @Inject
@@ -386,7 +386,7 @@ public final class XpRatePlugin extends Plugin
             pending = null;
             // Wait for the selection and login to settle. Never clear successful save times here.
             if (!"bank".equals(event.getKey()) && !"location".equals(event.getKey())
-                && !"autoBank".equals(event.getKey()) && !"autoMap".equals(event.getKey())
+                && !"autoBank".equals(event.getKey())
                 && !event.getKey().endsWith("Hotkey"))
             {
                 progressEpoch.incrementAndGet();
@@ -496,8 +496,7 @@ public final class XpRatePlugin extends Plugin
         lastBank = bankToken;
         boolean selected = progressSelected();
         boolean bankDue = bankBuilt && settledBank == bankToken && config.bank() && config.autoBank();
-        boolean mapSelected = config.location() && config.autoMap();
-        if (!selected && !bankDue && !mapSelected && !savingBank.get() && !savingMap.get())
+        if (!selected && !bankDue && !savingBank.get() && !savingMap.get())
         {
             return;
         }
@@ -517,13 +516,14 @@ public final class XpRatePlugin extends Plugin
         }
         matched = true;
         long now = clock.getAsLong();
-        if (bankDue && !savingBank.get() && stock.canAttempt(now, AUTO_INTERVAL, MANUAL_INTERVAL)
+        if (bankDue && !savingBank.get() && stock.due(now, AUTO_INTERVAL)
+            && (lastBankAttempt == null || now - lastBankAttempt >= MANUAL_INTERVAL)
             && client.getVarbitValue(VarbitID.BANK_CURRENTTAB) != POTION_STORE_TAB && activeGeneration(token))
         {
-            stock.attempted = now;
+            lastBankAttempt = now;
             requestBank(token, bankToken, now, true, false);
         }
-        if (!activeGeneration(token) || (!selected && !mapSelected))
+        if (!activeGeneration(token) || !selected)
         {
             return;
         }
@@ -550,13 +550,7 @@ public final class XpRatePlugin extends Plugin
         {
             return;
         }
-        // Check eligibility only when due. Never read a path or react to movement.
-        if (mapSelected && !savingMap.get() && position.canAttempt(now, MAP_INTERVAL, MAP_INTERVAL))
-        {
-            position.attempted = now;
-            requestMap(token, mapEpoch.get(), now, false);
-        }
-        if (selected && activeGeneration(token) && (config.autoProgress() || now - autoFrom >= AUTO_INTERVAL)
+        if (activeGeneration(token) && (config.autoProgress() || now - autoFrom >= AUTO_INTERVAL)
             && pending == null && !writing.get() && progressReady(now)
             && (lastAutoAttempt == null || now - lastAutoAttempt >= MANUAL_INTERVAL))
         {
@@ -888,22 +882,22 @@ public final class XpRatePlugin extends Plugin
         }
     }
 
-    private void requestMap(long token, long area, long pressed, boolean manual)
+    private void requestMap(long token, long area, long pressed)
     {
-        if (!activeGeneration(token) || !config.location() || (!manual && !config.autoMap())
-            || client.getGameState() != GameState.LOGGED_IN
-            || (manual && (Keybind.NOT_SET.equals(mapBinding) || !distinctKey(mapBinding))))
+        if (!activeGeneration(token) || !config.location()
+            || Keybind.NOT_SET.equals(mapBinding) || client.getGameState() != GameState.LOGGED_IN
+            || !distinctKey(mapBinding))
         {
             return;
         }
         if (!currentMap(area, pressed))
         {
-            manualFeedback(manual, "Map request expired. Try again in a safe area.");
+            feedback("Map request expired. Try again in a safe area.");
             return;
         }
-        if (savingMap.get() || !position.due(clock.getAsLong()))
+        if (savingMap.get() || !position.due(clock.getAsLong(), MANUAL_INTERVAL))
         {
-            manualFeedback(manual, "Map export is limited to one save per minute.");
+            feedback("Map export is limited to one save per minute.");
             return;
         }
         String allowed = config.character();
@@ -915,7 +909,7 @@ public final class XpRatePlugin extends Plugin
         }
         if (!Snapshot.permitted(true, allowed, current))
         {
-            manualFeedback(manual, "Set Character name to the active character before exporting.");
+            feedback("Set Character name to the active character before exporting.");
             return;
         }
         BooleanSupplier active = () -> activeGeneration(token) && currentMap(area, pressed);
@@ -926,10 +920,10 @@ public final class XpRatePlugin extends Plugin
         }
         if (point == null)
         {
-            manualFeedback(manual, "Use the surface on a normal world outside PvP, the Wilderness and instances.");
+            feedback("Use the surface on a normal world outside PvP, the Wilderness and instances.");
             return;
         }
-        saveExtra(manual, position, point, token, savingMap, () -> currentMap(area, pressed),
+        saveExtra(true, position, point, token, savingMap, () -> currentMap(area, pressed),
             "Map position saved locally to location.json.", "Map save cancelled or failed. Try again later.");
     }
 
@@ -963,7 +957,7 @@ public final class XpRatePlugin extends Plugin
             manualFeedback(manual, "Open the normal bank, wait for it to settle and press the hotkey again.");
             return;
         }
-        if (savingBank.get() || !stock.due(clock.getAsLong()))
+        if (savingBank.get() || !stock.due(clock.getAsLong(), MANUAL_INTERVAL))
         {
             manualFeedback(manual, "Bank export is limited to one save per minute.");
             return;
@@ -1056,22 +1050,15 @@ public final class XpRatePlugin extends Plugin
         }
     }
 
-    // Each bank/map stream has its own monotonic save time. The client-thread
-    // attempt limit also bounds failed captures. Never reset these on a hop,
-    // profile toggle, widget rebuild, interrupted write or settings change.
+    // Bank and manual map saves have independent cooldowns. Never reset them
+    // on a hop, profile toggle, widget rebuild or settings change.
     private final class Export
     {
         private volatile Long last;
-        private Long attempted;
 
-        private boolean canAttempt(long now, long interval, long retry)
+        private boolean due(long now, long interval)
         {
-            return (last == null || now - last >= interval) && (attempted == null || now - attempted >= retry);
-        }
-
-        private boolean due(long now)
-        {
-            return last == null || now - last >= MANUAL_INTERVAL;
+            return last == null || now - last >= interval;
         }
 
         private boolean write(Snapshot snapshot, long token, BooleanSupplier stillCurrent)

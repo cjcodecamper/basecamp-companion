@@ -64,7 +64,7 @@ final class LifecycleCheck implements XpRateConfig
     private String feedback = "";
     private boolean bank, session, hidden, rates, membership;
     private boolean equipment, quests, location;
-    private boolean autoProgress, autoBank, autoMap;
+    private boolean autoProgress, autoBank;
     private boolean equipped = true;
     private boolean ardougne = true;
     private boolean instance, wilderness, pvp;
@@ -100,7 +100,6 @@ final class LifecycleCheck implements XpRateConfig
 
     @Override public boolean autoProgress() { return autoProgress; }
     @Override public boolean autoBank() { return autoBank; }
-    @Override public boolean autoMap() { return autoMap; }
     @Override public boolean enabled() { return rates; }
     @Override public boolean membership() { return membership; }
     @Override public boolean equipment() { return equipment; }
@@ -658,8 +657,15 @@ final class LifecycleCheck implements XpRateConfig
         check(!key(KeyEvent.KEY_PRESSED));
         location = true;
         change("location");
-        ticks(200);
-        check(positionReads == 0 && playerReads == 0 && jobs.isEmpty());
+        // An older preview profile can still send a change for the retired setting.
+        ConfigChanged legacy = new ConfigChanged();
+        legacy.setGroup(XpRateConfig.GROUP);
+        legacy.setKey("autoMap");
+        legacy.setNewValue("true");
+        events.post(legacy);
+        ticks(6001);
+        frames();
+        check(positionReads == 0 && playerReads == 0 && jobs.isEmpty() && !Files.exists(file));
         bank = true;
         hotkey = SAVE;
         change("bank");
@@ -726,9 +732,15 @@ final class LifecycleCheck implements XpRateConfig
         check(export.keySet().equals(Set.of("version", "account_name", "exported_at", "x", "y", "plane")));
         check(export.get("x").getAsInt() == 3222 && export.get("y").getAsInt() == 3219);
         int reads = positionReads;
+        point = new WorldPoint(3223, 3219, 0);
+        ticks(99);
         request();
-        ticks(200);
         check(positionReads == reads && feedback.contains("one save per minute") && jobs.isEmpty());
+        check(read(file).equals(export));
+        ticks(1);
+        request();
+        finish();
+        check(positionReads == reads + 1 && read(file).get("x").getAsInt() == 3223);
         plugin.shutDown();
         events.unregister(plugin);
         Files.delete(file);
@@ -1038,18 +1050,16 @@ final class LifecycleCheck implements XpRateConfig
         change("locationHotkey");
         request();
         finish();
-        mapKey = Keybind.NOT_SET;
-        autoProgress = autoBank = autoMap = true;
+        Path pin = folder.resolve("location.json");
+        String manual = Files.readString(pin);
+        point = new WorldPoint(3223, 3219, 0);
+        autoProgress = autoBank = true;
         change("autoProgress");
         change("autoBank");
-        change("autoMap");
         openBank();
-        ticks(147);
-        check(jobs.isEmpty() && positionReads == 1);
-        location = false;
-        change("location");
-        ticks(5848);
+        ticks(5995);
         check(jobs.isEmpty() && wornReads == 1 && bankReads == 1);
+        check(positionReads == 1 && Files.readString(pin).equals(manual));
         endAutomatic();
     }
 
@@ -1101,8 +1111,8 @@ final class LifecycleCheck implements XpRateConfig
         equipment = true; // Existing hourly progress, no early save or map consent.
         startAutomatic();
         ticks(5901); // 59 minutes after the first matching tick.
-        autoMap = true;
-        change("autoMap");
+        location = true;
+        change("location");
         ticks(99);
         check(jobs.isEmpty() && wornReads == 0);
         ticks(1);
@@ -1200,7 +1210,6 @@ final class LifecycleCheck implements XpRateConfig
         rates = membership = equipment = quests = session = bank = location = true;
         autoProgress = (mask & 1) != 0;
         autoBank = (mask & 2) != 0;
-        autoMap = (mask & 4) != 0;
         startAutomatic();
         ticks(16);
         events.post(new ScriptPostFired(ScriptID.BANKMAIN_FINISHBUILDING));
@@ -1210,14 +1219,14 @@ final class LifecycleCheck implements XpRateConfig
         ticks(1);
         frames();
         flushAutomatic(Integer.bitCount(mask));
-        assertFiles(autoProgress, autoBank, autoMap);
+        assertFiles(autoProgress, autoBank, false);
         check(wornReads == (autoProgress ? 1 : 0) && questReads == (autoProgress ? Quest.values().length : 0));
-        check(bankReads == (autoBank ? 1 : 0) && positionReads == (autoMap ? 1 : 0));
-        if (mask == 7)
+        check(bankReads == (autoBank ? 1 : 0) && positionReads == 0);
+        if (mask == 3)
         {
-            for (String name : EXPORTS)
+            for (int i = 0; i < 6; i++)
             {
-                JsonObject file = read(folder.resolve(name + ".json"));
+                JsonObject file = read(folder.resolve(EXPORTS[i] + ".json"));
                 check(file.get("account_name").getAsString().equals(player));
                 check(Instant.parse(file.get("exported_at").getAsString()).equals(plugin.utc.get()));
             }
@@ -1227,55 +1236,52 @@ final class LifecycleCheck implements XpRateConfig
             check(read(folder.resolve("quests.json")).getAsJsonArray("completed_diaries").size() == 1);
             check(read(folder.resolve("session.json")).get("elapsed_seconds").getAsInt() == 10);
             check(read(folder.resolve("bank.json")).getAsJsonArray("items").size() == 2);
-            check(read(folder.resolve("location.json")).get("x").getAsInt() == 3222);
             xp += 400;
             money += 25;
             runes += 50;
             equipped = ardougne = false;
             point = new WorldPoint(3223, 3219, 0);
             events.post(new ItemContainerChanged(InventoryID.BANK, AdventureCheck.container()));
-            // The map can refresh every 90 seconds. Progress and bank data
-            // cannot. Exercise every boundary in a complete simulated hour.
-            for (int interval = 1; interval <= 40; interval++)
-            {
-                ticks(149);
-                frames();
-                check(jobs.isEmpty() && bankReads == 1 && positionReads == interval && wornReads == 1);
-                ticks(1);
-                frames();
-                flushAutomatic(interval == 40 ? 3 : 1);
-            }
+            // The six automatic files refresh hourly. Movement never triggers a map read.
+            ticks(5999);
+            frames();
+            check(jobs.isEmpty() && bankReads == 1 && positionReads == 0 && wornReads == 1);
+            ticks(1);
+            frames();
+            flushAutomatic(2);
+            checkProgressTimes(plugin.utc.get(), plugin.utc.get());
+            assertFiles(true, true, false);
             check(read(folder.resolve("xp-rate.json")).getAsJsonObject("stats").getAsJsonObject("magic").get("experience").getAsInt() == xp);
             check(read(folder.resolve("equipment.json")).getAsJsonArray("equipment").size() == 0);
             check(read(folder.resolve("quests.json")).getAsJsonArray("completed_diaries").size() == 0);
             JsonObject elapsed = read(folder.resolve("session.json"));
             check(elapsed.get("elapsed_seconds").getAsInt() == 3610 && elapsed.get("coins_delta").getAsInt() == 25);
             check(read(folder.resolve("bank.json")).getAsJsonArray("items").get(0).getAsJsonObject().get("quantity").getAsInt() == runes);
-            check(read(folder.resolve("location.json")).get("x").getAsInt() == 3223);
+            check(positionReads == 0);
 
             state(GameState.HOPPING);
             state(GameState.LOGGED_IN);
             events.post(new ProfileChanged());
-            autoProgress = autoBank = autoMap = false;
+            autoProgress = autoBank = false;
             change("autoBank");
-            autoProgress = autoBank = autoMap = true;
+            autoProgress = autoBank = true;
             change("autoBank");
             openBank();
             ticks(147);
             frames();
-            check(jobs.isEmpty() && bankReads == 2 && positionReads == 41 && wornReads == 2);
+            check(jobs.isEmpty() && bankReads == 2 && positionReads == 0 && wornReads == 2);
             location = false;
             change("location");
             ticks(5850);
             frames();
-            check(jobs.isEmpty() && bankReads == 2 && positionReads == 41 && wornReads == 2);
+            check(jobs.isEmpty() && bankReads == 2 && positionReads == 0 && wornReads == 2);
         }
         endAutomatic();
     }
 
     private void blockedAutomatic() throws Exception
     {
-        autoProgress = autoMap = autoBank = true;
+        autoProgress = autoBank = true;
         startAutomatic();
         openBank();
         ticks(6001);
@@ -1303,21 +1309,8 @@ final class LifecycleCheck implements XpRateConfig
 
     private void sensitiveAutomatic() throws Exception
     {
-        autoBank = bank = autoMap = location = true;
-        pvp = true;
+        autoBank = bank = location = true;
         startAutomatic();
-        ticks(18);
-        check(jobs.isEmpty() && positionReads == 0 && bankReads == 0);
-        pvp = false;
-        ticks(149);
-        check(jobs.isEmpty() && positionReads == 0);
-        ticks(1);
-        check(positionReads == 1 && jobs.size() == 1);
-        VarbitChanged wild = new VarbitChanged();
-        wild.setVarbitId(VarbitID.INSIDE_WILDERNESS);
-        wilderness = true;
-        events.post(wild);
-        flushAutomatic(1);
         used = 4; // Mismatched occupied slot count rejects an incomplete bank.
         openBank();
         check(bankReads == 1 && jobs.isEmpty());
@@ -1329,7 +1322,7 @@ final class LifecycleCheck implements XpRateConfig
         closeBank();
         flushAutomatic(1);
         ticks(100);
-        check(!Files.exists(folder) && bankReads == 2 && positionReads == 1);
+        check(!Files.exists(folder) && bankReads == 2 && positionReads == 0);
         tab = 15;
         openBank();
         ticks(100);
@@ -1340,7 +1333,7 @@ final class LifecycleCheck implements XpRateConfig
     private void cancelAutomatic(String cause) throws Exception
     {
         rates = membership = equipment = quests = session = bank = location = true;
-        autoProgress = autoBank = autoMap = true;
+        autoProgress = autoBank = true;
         startAutomatic();
         ticks(16);
         openBank();
@@ -1352,23 +1345,23 @@ final class LifecycleCheck implements XpRateConfig
             case "mismatch": player = "Other"; ticks(1); break;
             case "timeout": now += TimeUnit.SECONDS.toNanos(6); break;
             case "revocation":
-                autoProgress = autoBank = autoMap = false;
+                autoProgress = autoBank = false;
                 change("autoProgress");
                 change("autoBank");
-                change("autoMap");
-                autoProgress = autoBank = autoMap = true;
-                change("autoMap");
+                autoProgress = autoBank = true;
+                change("autoProgress");
+                change("autoBank");
                 break;
             default: throw new AssertionError(cause);
         }
-        flushAutomatic(3);
-        check(!Files.exists(folder));
+        flushAutomatic(2);
+        check(positionReads == 0 && !Files.exists(folder));
         endAutomatic();
     }
 
     static void automatic() throws Exception
     {
-        for (int mask = 0; mask < 8; mask++)
+        for (int mask = 0; mask < 4; mask++)
         {
             new LifecycleCheck().selections(mask);
         }
@@ -1382,7 +1375,7 @@ final class LifecycleCheck implements XpRateConfig
         {
             new LifecycleCheck().cancelAutomatic(cause);
         }
-        System.out.println("Passed all seven automatic exports, eight opt-in combinations, map and hourly caps, retries and cancellation.");
+        System.out.println("Passed six automatic exports, four opt-in combinations, no passive position reads, hourly caps, retries and cancellation.");
     }
 
     static Snapshot[] examples(Instant time)

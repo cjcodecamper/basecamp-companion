@@ -90,7 +90,7 @@ public final class SnapshotCheck
         XpRateConfig defaults = new XpRateConfig() {};
         check(!defaults.enabled() && !defaults.membership() && !defaults.session() && !defaults.bank() && defaults.character().isEmpty());
         check(!defaults.quests() && !defaults.equipment() && !defaults.location());
-        check(!defaults.autoProgress() && !defaults.autoBank() && !defaults.autoMap());
+        check(!defaults.autoProgress() && !defaults.autoBank());
         check(defaults.progressHotkey().equals(net.runelite.client.config.Keybind.NOT_SET));
         check(defaults.locationHotkey().equals(net.runelite.client.config.Keybind.NOT_SET));
         check(defaults.bankHotkey().equals(net.runelite.client.config.Keybind.NOT_SET));
