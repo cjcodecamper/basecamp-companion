@@ -1,0 +1,75 @@
+plugins {
+    id 'java'
+}
+
+repositories {
+    maven {
+        url = 'https://repo.runelite.net'
+        content { includeGroup 'net.runelite'; includeGroup 'net.runelite.arn' }
+    }
+    mavenCentral()
+}
+
+group = 'guide.xprate'
+def pluginMetadata = new Properties()
+file('runelite-plugin.properties').withInputStream { pluginMetadata.load(it) }
+version = pluginMetadata.getProperty('version', 'dev')
+
+// Match plugin-hub/runelite.version for local checks. The Hub supplies its own standard build.
+def runeLiteVersion = '1.13.10'
+
+dependencies {
+    compileOnly "net.runelite:client:${runeLiteVersion}"
+    testImplementation "net.runelite:client:${runeLiteVersion}"
+    testImplementation 'junit:junit:4.13.2'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release.set(11)
+}
+
+jar {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+test {
+    useJUnit()
+    enableAssertions = true
+    systemProperty 'user.home', layout.buildDirectory.dir('check-home').get().asFile.absolutePath
+    testLogging {
+        events 'passed', 'failed'
+        showStandardStreams = true
+    }
+}
+
+tasks.register('exampleFiles', JavaExec) {
+    group = 'verification'
+    description = 'Write artificial, account-free interop samples under build/examples.'
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set('guide.xprate.SnapshotCheck')
+    enableAssertions = true
+    systemProperty 'user.home', layout.buildDirectory.dir('example-home').get().asFile.absolutePath
+    def examples = layout.buildDirectory.dir('examples').get().asFile
+    doFirst { examples.mkdirs() }
+    args examples.absolutePath
+}
+
+tasks.register('runPreview', JavaExec) {
+    group = 'application'
+    description = 'Open a separate development client with the local plugin. Requires a GUI.'
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass.set('guide.xprate.Review')
+    enableAssertions = true
+    args '--preview'
+    systemProperty 'user.home', layout.projectDirectory.dir('.preview-home').asFile.absolutePath
+}
+
+tasks.register('run') {
+    group = 'application'
+    description = 'Launch the isolated RuneLite development preview.'
+    dependsOn 'runPreview'
+}

@@ -1,0 +1,21 @@
+.gradle/
+build/
+.idea/
+out/
+*.iml
+*.class
+baseline.json
+xp-rate.json
+membership.json
+bank.json
+session.json
+.preview-home/
+
+# Local client and IDE data
+.runelite/
+*.log
+.vscode/
+.DS_Store
+equipment.json
+quests.json
+location.json
