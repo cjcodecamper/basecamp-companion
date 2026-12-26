@@ -1,51 +1,59 @@
 # Basecamp Companion
 
-Connect one RuneLite character to [OSRS Basecamp](https://osrsbasecamp.whiteelephant6.chatgpt.site/#getting-started/plugins) for training plans, worn gear, quest progress, bank counts and travel. The plugin writes readable JSON files locally. It makes no network requests and sends no game inputs. You can use the files on their own, without a subscription, another application or a Basecamp account.
+Basecamp Companion 1.5.0 saves local snapshots of one RuneLite character for [OSRS Basecamp](https://osrsbasecamp.whiteelephant6.chatgpt.site/#getting-started/plugins/connect). You can use all seven exports without assigning a shortcut. The plugin makes no network requests, sends no game inputs and works without another application or a Basecamp account.
 
-## Save a snapshot
+## Set up automatic saves
 
-1. In RuneLite settings, open **Basecamp Companion**. Enter your in-game **Character name**. A blank or different name blocks exports. Never put login details here.
-2. Turn on only the exports you want. All seven start off. If you used a previous preview, check any retained settings. Keep RuneLite XP Tracker enabled. Use a regular world. Special modes with separate progress are excluded.
-3. Assign a **Progress export hotkey** for the five progress options below. While logged in, press it once. Wait for the local confirmation and check the number of files saved. The bank and map each have their own shortcut.
+1. Open **Basecamp Companion** in RuneLite settings. Set **Character name** to your in-game display name. Never enter login details. Keep RuneLite XP Tracker enabled and use a regular game world.
+2. Turn on the **Allow** switches for the files you want. All seven default to off. Check any choices retained from a previous version.
+3. Turn on the automatic options you want below. They default to off, including for existing users. Each still requires the corresponding export permission. You can leave all hotkeys unset.
 
-## Optional browser connection
+| Automatic option | When Companion writes |
+| --- | --- |
+| **Start progress automatically** | After about 10 seconds with matching character and stable settings, then at most once an hour per selected progress file. With this option off, the first automatic progress save waits a full hour. |
+| **Automatic bank snapshots** | When you open the ordinary bank yourself and it stays stable for two game ticks. At most once an hour, only while the bank is open. |
+| **Automatic map snapshots** | One eligible ground-level tile after the initial warm-up, then at most every 90 seconds. The file holds only the latest point. |
 
-1. Open [OSRS Basecamp](https://osrsbasecamp.whiteelephant6.chatgpt.site/#getting-started/plugins).
-2. Sign in to Basecamp and link the same character. Open **Getting started → Plugin setup → Connect RuneLite**. Select the features you want to use. All seven start unchecked in the browser.
-3. In desktop Chrome or Edge, choose **Connect character folder**. Select only your character's folder, shown below. The browser grants read access to this directory. Basecamp reads just the selected filenames every ten seconds while the tab is visible. Other browsers can use **Import files once** to choose one or more exports. Selecting an export in a new connection stops its previous individual file reader, including when the replacement is missing or unreadable. Reconnect that file to use it again.
+Automatic saves run quietly. Switching worlds, changing profiles or toggling options cannot shorten a successful file's cooldown within a running client. The timers are in memory and start over in a new client. A blank or mismatched character name blocks all saves. Special modes with separate progress are excluded.
+
+## Connect the folder once
+
+1. In desktop Chrome or Edge, sign in to [OSRS Basecamp](https://osrsbasecamp.whiteelephant6.chatgpt.site/#getting-started/plugins/connect) and link the same character. Choose **Connect RuneLite** if the connection panel is closed.
+2. After the first save, choose **Connect all 7 & remember** and grant read access to just your character folder. To share fewer files, select individual exports, **Remember this folder on this device** and **Connect character folder**. Other browsers can use **Import files once**.
+3. Keep Basecamp visible and unlocked. Open your normal bank in game and leave it open for a few seconds. Within ten minutes of the snapshot, choose **Review bank** and check the counts before choosing **Apply and keep synced**. Later eligible snapshots update automatically. Changing the connection or editing counts can require a fresh review.
 
 ```text
 ~/.runelite/plugin-data/basecamp-companion/<display name>/
 ```
 
-On Windows, start at `%USERPROFILE%\.runelite\plugin-data\basecamp-companion\`. On macOS, press **Command-Shift-G** in Finder. The [developer preview](TESTING.md) uses the project's **.preview-home** in place of your normal home folder. The folder appears after the first successful export. Older files under `.runelite/field-guide/` stay in place.
+On macOS use **Copy Plugin Hub path** and press **Command-Shift-G** in the folder picker. On Windows start at `%USERPROFILE%\.runelite\plugin-data\basecamp-companion\`. The [developer preview](TESTING.md) uses the project's **.preview-home** in place of your usual home folder. Your folder appears after the first successful export.
 
-## Progress snapshots
+Basecamp checks selected files every ten seconds while the page is visible and unlocked. A remembered folder can reconnect on this device for the same account and character while the browser allows access. Select **Allow read access** if the browser asks again. Pairing all seven replaces individual file readers and switches off automatic RuneProfile quest checks. Live Location Sharing has separate controls.
 
-| Setting | File | What Basecamp uses |
+## What is saved
+
+| Export permission | File | Contents |
 | --- | --- | --- |
-| Allow XP export | xp-rate.json | Total XP for all skills and active XP Tracker rates. Higher saved progress stays intact. |
-| Allow equipment export | equipment.json | Worn items for Character and Gear. Carried inventory is excluded. |
+| Allow XP export | xp-rate.json | All skill totals and active XP Tracker rates. Basecamp keeps higher saved progress. |
+| Allow equipment export | equipment.json | Worn items only. Online artwork and models require a separate browser choice and can send item identifiers to the OSRS Wiki and OpenRS2. |
 | Allow quests and diaries | quests.json | Finished and in-progress quests and completed diary tiers. Manual steps stay intact. |
-| Allow membership export | membership.json | The members or free guide. No credit or billing details. |
-| Allow session export | session.json | Skill totals, elapsed time and the change in carried coins. |
+| Allow membership export | membership.json | Member or free status. No credit or billing details. |
+| Allow session export | session.json | Skill totals, elapsed play time and the change in carried coins. |
+| Allow bank export | bank.json | Names, IDs and quantities across ordinary tabs, even when searching. Excludes placeholders, fillers, potion storage and other vaults. |
+| Allow map export | location.json | Exact surface tile outside PvP, the Wilderness and instances on eligible worlds. No world number, nearby players or route history. Anyone with ongoing access to the file can observe changes. |
 
-The first automatic progress save waits one hour after matching your logged-in character. Automatic saves are at least one hour apart. Changing progress options, switching profiles, logging out or hopping worlds restarts the wait. The progress key saves your selected files together and defers the next automatic save for an hour. Check the time on each file if the client is still loading. If a source is temporarily unavailable, the other selected files can still save. A failed save leaves the previous file in place. Check the saved count and timestamps before using the data.
+Every file includes your display name and export time in plain text. Keep the folder private. If data is unavailable, Companion leaves the previous file in place. Early automatic progress retries missing files after at least one minute without rewriting successful ones. An incomplete bank can retry after a minute if it remains open. A skipped map check waits another 90 seconds.
 
-Basecamp accepts current XP totals, membership and session readings for 65 minutes. XP rates expire after two minutes. Online equipment artwork and models require a separate browser choice and can send item identifiers to the OSRS Wiki and OpenRS2.
+## Reading the timestamps
 
-For training, press the progress key and connect a fresh session reading **before** starting an adventure in [Today](https://osrsbasecamp.whiteelephant6.chatgpt.site/#camp/plan). Start within 90 seconds. Press the key again after your final XP gain and wait for the new reading before logging the session. When using **Import files once**, select session.json again after training. Keep session tracking checked between the two imports. You can import a bank file separately during the adventure. Idle time counts. Long stalls and loading gaps are skipped. Hopping worlds, logging out or moving the system clock back far enough to invalidate elapsed time starts a new baseline. If carried coins are unavailable at the first reading, the change can be unknown. Bank transfers change carried coins, so enter your net profit separately.
+These are periodic snapshots. Basecamp accepts XP totals, membership and ongoing session updates for 65 minutes. XP rates and the local map pin expire after two minutes. An old bank file cannot be newly imported after ten minutes. Previously approved counts stay saved.
 
-## Two exports you control
+For a measured adventure, start in [Today](https://osrsbasecamp.whiteelephant6.chatgpt.site/#camp/plan) within 90 seconds of a fresh session snapshot. Wait for a new reading before logging the result. A short adventure between hourly snapshots may have no measured gain. Idle time counts. Long stalls and loading gaps are skipped. Hopping worlds, logging out or moving the clock back far enough to invalidate elapsed time starts a new baseline. Bank transfers affect carried coins, so enter net profit separately.
 
-**Bank** — Turn on **Allow bank export** and assign a **Bank export hotkey**. Reopen your regular bank, wait for two stable game ticks after opening or switching tabs, press once and leave it open until RuneLite confirms the save. Review the first **bank.json** snapshot in [Bank](https://osrsbasecamp.whiteelephant6.chatgpt.site/#camp/bank). Repeat the keypress to refresh after a change. All ordinary tabs are included, even when searching. Placeholders, fillers, separate potion storage and other vaults are excluded.
-
-**Map** — Turn on **Allow map export** and assign a different **Map export hotkey**. Press it to save a single ground-level position in **location.json**. Use the surface on a normal world outside PvP areas, the Wilderness and instances. Basecamp's local position expires after two minutes. The last file stays on disk. No route history is exported.
-
-All three hotkeys start unset. Choose three distinct shortcuts that you do not use for typing, such as unused function keys. Avoid modifier-only bindings, AltGr and the Windows key. Allow one minute between successful saves for each shortcut. The bank and map also have separate checkboxes in Basecamp.
+For an optional earlier update, assign distinct shortcuts to **Progress export hotkey**, **Bank export hotkey** or **Map export hotkey**. Avoid modifier-only keys, AltGr and the Windows key. Press the progress shortcut before and after a short adventure if you want precise endpoints. Leave at least a minute between successful saves of the same kind. A manual save also postpones that file's next automatic update.
 
 ## Disconnect
 
-Uncheck a feed in Basecamp or choose **Disconnect** to end folder access in the tab. Reloading the page or switching characters also disconnects. Turn off the corresponding RuneLite switches to stop writing. Applied progress, session readings and bank counts can remain in your encrypted browser save. Worn gear and local map position from this folder stay in the tab. Other integrations, including Live Location Sharing, have separate controls.
+Choose **Disconnect and forget** in Basecamp to stop polling and remove the remembered folder connection, or uncheck individual files. Applied progress, session readings and approved bank counts can remain in your encrypted browser save. Gear and the local map pin from this folder stay in the tab.
 
-Every export contains a character name and a timestamp in plain text. Turning off a switch leaves the previous file on disk. Before reconnecting, remove any old exports you no longer want to share. Keep the folder private, especially when filing an issue.
+Turn off the relevant **Allow** switches in RuneLite to stop file writes. Disabling only **Start progress automatically** restores the original hourly schedule. Remove old files yourself if you no longer want them on disk.

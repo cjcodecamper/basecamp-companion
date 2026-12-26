@@ -27,6 +27,13 @@ public class CompanionTest
     }
 
     @Test
+    public void automaticExports() throws Exception
+    {
+        Files.createDirectories(Path.of("build"));
+        LifecycleCheck.automatic();
+    }
+
+    @Test
     public void registerWithoutLaunchingClient() throws Exception
     {
         Review.main(new String[0]);

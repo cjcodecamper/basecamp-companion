@@ -4,9 +4,9 @@ import com.google.inject.Provides;
 import java.awt.event.KeyEvent;
 import java.io.IOException;
 import java.time.Instant;
-import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.EnumSet;
-import java.util.List;
+import java.util.Map;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import javax.inject.Inject;
 import static guide.xprate.Snapshot.source;
@@ -71,6 +72,8 @@ public final class XpRatePlugin extends Plugin
     private static final Logger LOG = LoggerFactory.getLogger(XpRatePlugin.class);
     private static final long MANUAL_INTERVAL = TimeUnit.MINUTES.toNanos(1);
     private static final long AUTO_INTERVAL = TimeUnit.HOURS.toNanos(1);
+    private static final long WARMUP = TimeUnit.SECONDS.toNanos(10);
+    private static final long MAP_INTERVAL = TimeUnit.SECONDS.toNanos(90);
     private static final long REQUEST_LIMIT = TimeUnit.SECONDS.toNanos(5);
     private static final int POTION_STORE_TAB = 15;
     // The same display name can belong to a different save on temporary
@@ -102,7 +105,13 @@ public final class XpRatePlugin extends Plugin
     private final AtomicLong progressEpoch = new AtomicLong();
     private long activeEpoch = -1;
     private long autoFrom;
+    private long matchedFrom;
+    private Long lastAutoAttempt;
     private volatile Long lastProgressSave;
+    // The client reads only while writing is false. The single worker publishes
+    // successful saves before clearing writing. A partial batch can retry just
+    // the missing files without exporting successful ones again.
+    private final Map<Progress, Long> progressSaves = new EnumMap<>(Progress.class);
     private volatile ProgressRequest pending;
     private final Export stock = new Export();
     private final Export position = new Export();
@@ -197,14 +206,14 @@ public final class XpRatePlugin extends Plugin
         long bankToken = bankEpoch.get();
         long pressed = clock.getAsLong();
         boolean ready = bankBuilt && settledBank == bankToken;
-        clientThread.invokeLater(() -> requestBank(token, bankToken, pressed, ready));
+        clientThread.invokeLater(() -> requestBank(token, bankToken, pressed, ready, true));
     });
 
     private final ExportKey mapKey = new ExportKey(() -> mapBinding, token ->
     {
         long area = mapEpoch.get();
         long pressed = clock.getAsLong();
-        clientThread.invokeLater(() -> requestMap(token, area, pressed));
+        clientThread.invokeLater(() -> requestMap(token, area, pressed, true));
     });
 
     @Inject
@@ -249,9 +258,34 @@ public final class XpRatePlugin extends Plugin
         return binding;
     }
 
+    private enum Progress
+    {
+        XP(XpRateConfig::enabled),
+        MEMBERSHIP(XpRateConfig::membership),
+        SESSION(XpRateConfig::session),
+        EQUIPMENT(XpRateConfig::equipment),
+        QUESTS(XpRateConfig::quests);
+
+        private final Predicate<XpRateConfig> selected;
+
+        Progress(Predicate<XpRateConfig> selected)
+        {
+            this.selected = selected;
+        }
+    }
+
+    private static final Progress[] PROGRESS = Progress.values();
+
     private boolean progressSelected()
     {
-        return config.enabled() || config.session() || config.membership() || config.equipment() || config.quests();
+        for (Progress feed : PROGRESS)
+        {
+            if (feed.selected.test(config))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private synchronized void updateKeys()
@@ -350,8 +384,9 @@ public final class XpRatePlugin extends Plugin
         {
             generation.incrementAndGet();
             pending = null;
-            // A newly selected feed must wait a full hour too.
+            // Wait for the selection and login to settle. Never clear successful save times here.
             if (!"bank".equals(event.getKey()) && !"location".equals(event.getKey())
+                && !"autoBank".equals(event.getKey()) && !"autoMap".equals(event.getKey())
                 && !event.getKey().endsWith("Hotkey"))
             {
                 progressEpoch.incrementAndGet();
@@ -460,7 +495,9 @@ public final class XpRatePlugin extends Plugin
         settledBank = bankBuilt && lastBank == bankToken ? bankToken : -1;
         lastBank = bankToken;
         boolean selected = progressSelected();
-        if (!selected && !savingBank.get() && !savingMap.get())
+        boolean bankDue = bankBuilt && settledBank == bankToken && config.bank() && config.autoBank();
+        boolean mapSelected = config.location() && config.autoMap();
+        if (!selected && !bankDue && !mapSelected && !savingBank.get() && !savingMap.get())
         {
             return;
         }
@@ -471,7 +508,7 @@ public final class XpRatePlugin extends Plugin
         }
         if (name == null)
         {
-            if (matched || bankBuilt || savingMap.get() || writing.get() || pending != null)
+            if (matched || bankBuilt || savingBank.get() || savingMap.get() || writing.get() || pending != null)
             {
                 matched = false;
                 resetProfile();
@@ -479,11 +516,17 @@ public final class XpRatePlugin extends Plugin
             return;
         }
         matched = true;
-        if (!selected)
+        long now = clock.getAsLong();
+        if (bankDue && !savingBank.get() && stock.canAttempt(now, AUTO_INTERVAL, MANUAL_INTERVAL)
+            && client.getVarbitValue(VarbitID.BANK_CURRENTTAB) != POTION_STORE_TAB && activeGeneration(token))
+        {
+            stock.attempted = now;
+            requestBank(token, bankToken, now, true, false);
+        }
+        if (!activeGeneration(token) || (!selected && !mapSelected))
         {
             return;
         }
-        long now = clock.getAsLong();
         if (config.session())
         {
             Session recording = session;
@@ -499,11 +542,23 @@ public final class XpRatePlugin extends Plugin
         if (activeEpoch != epoch)
         {
             activeEpoch = epoch;
+            matchedFrom = now;
             autoFrom = now;
             return;
         }
-        if (now - autoFrom >= AUTO_INTERVAL && elapsedSinceSave(now, AUTO_INTERVAL)
-            && pending == null && !writing.get())
+        if (now - matchedFrom < WARMUP)
+        {
+            return;
+        }
+        // Check eligibility only when due. Never read a path or react to movement.
+        if (mapSelected && !savingMap.get() && position.canAttempt(now, MAP_INTERVAL, MAP_INTERVAL))
+        {
+            position.attempted = now;
+            requestMap(token, mapEpoch.get(), now, false);
+        }
+        if (selected && activeGeneration(token) && (config.autoProgress() || now - autoFrom >= AUTO_INTERVAL)
+            && pending == null && !writing.get() && progressReady(now)
+            && (lastAutoAttempt == null || now - lastAutoAttempt >= MANUAL_INTERVAL))
         {
             requestProgress(token, now, false);
         }
@@ -531,10 +586,10 @@ public final class XpRatePlugin extends Plugin
         return Snapshot.permitted(true, allowed, current) ? Snapshot.normalize(current) : null;
     }
 
-    private boolean elapsedSinceSave(long now, long interval)
+    private boolean progressReady(long now)
     {
         Long last = lastProgressSave;
-        return last == null || now - last >= interval;
+        return last == null || now - last >= MANUAL_INTERVAL;
     }
 
     private void requestProgress(long token, long pressed, boolean manual)
@@ -558,7 +613,7 @@ public final class XpRatePlugin extends Plugin
             }
             return;
         }
-        if (pending != null || writing.get() || !elapsedSinceSave(now, MANUAL_INTERVAL))
+        if (pending != null || writing.get() || !progressReady(now))
         {
             if (manual)
             {
@@ -567,13 +622,31 @@ public final class XpRatePlugin extends Plugin
             return;
         }
 
+        EnumSet<Progress> feeds = EnumSet.noneOf(Progress.class);
+        for (Progress feed : PROGRESS)
+        {
+            Long last = progressSaves.get(feed);
+            if ((manual || last == null || now - last >= AUTO_INTERVAL) && feed.selected.test(config))
+            {
+                feeds.add(feed);
+            }
+        }
+        if (feeds.isEmpty() || !activeGeneration(token))
+        {
+            return;
+        }
+        if (!manual)
+        {
+            lastAutoAttempt = now;
+        }
+
         // A manual save can establish a session before our first GameTick.
         // The next tick must clear it if the owner or world no longer matches.
         matched = true;
-        // Manual and hourly runs share one clock, including failed attempts.
+        // Keep the original full-hour wait for users who haven't opted into early saves.
         // Bank and map requests never enter this list or use this shortcut.
         autoFrom = now;
-        ProgressRequest request = new ProgressRequest(token, pressed, name, manual, config.quests());
+        ProgressRequest request = new ProgressRequest(token, pressed, name, manual, feeds);
         if (request.states != null)
         {
             pending = request;
@@ -590,16 +663,18 @@ public final class XpRatePlugin extends Plugin
         private final long pressed;
         private final String name;
         private final boolean manual;
+        private final EnumSet<Progress> feeds;
         private final QuestState[] states;
         private int index;
 
-        private ProgressRequest(long token, long pressed, String name, boolean manual, boolean quests)
+        private ProgressRequest(long token, long pressed, String name, boolean manual, EnumSet<Progress> feeds)
         {
             this.token = token;
             this.pressed = pressed;
             this.name = name;
             this.manual = manual;
-            states = quests ? new QuestState[QUESTS.length] : null;
+            this.feeds = feeds;
+            states = feeds.contains(Progress.QUESTS) ? new QuestState[QUESTS.length] : null;
         }
     }
 
@@ -697,31 +772,31 @@ public final class XpRatePlugin extends Plugin
         String name = request.name;
         // Presence in this fixed list represents one explicit opt-in. A null
         // entry reports an unavailable feed without substituting guessed data.
-        List<Snapshot> files = new ArrayList<>(5);
-        if (config.enabled())
+        Map<Progress, Snapshot> files = new EnumMap<>(Progress.class);
+        if (request.feeds.contains(Progress.XP))
         {
-            files.add(trackerActive ? readProgress(request, () -> Snapshot.capture(true, allowed, name, time,
+            files.put(Progress.XP, trackerActive ? readProgress(request, () -> Snapshot.capture(true, allowed, name, time,
                 skill -> source(active, client).getSkillExperience(skill), skill -> source(active, tracker).getXpHr(skill))) : null);
         }
-        if (config.membership())
+        if (request.feeds.contains(Progress.MEMBERSHIP))
         {
-            files.add(readProgress(request, () -> Snapshot.membership(true, allowed, name, time,
+            files.put(Progress.MEMBERSHIP, readProgress(request, () -> Snapshot.membership(true, allowed, name, time,
                 () -> source(active, client).getVarcIntValue(VarClientID.PLAYERMEMBER),
                 source(active, client).getWorldType().contains(WorldType.MEMBERS))));
         }
-        if (config.session())
+        if (request.feeds.contains(Progress.SESSION))
         {
-            files.add(readProgress(request, () -> session.sample(active, allowed, name, time,
+            files.put(Progress.SESSION, readProgress(request, () -> session.sample(active, allowed, name, time,
                 client::getSkillExperience, () -> client.getItemContainer(InventoryID.INV))));
         }
-        if (config.equipment())
+        if (request.feeds.contains(Progress.EQUIPMENT))
         {
-            files.add(readProgress(request, () -> Snapshot.equipment(active, allowed, name, time,
+            files.put(Progress.EQUIPMENT, readProgress(request, () -> Snapshot.equipment(active, allowed, name, time,
                 () -> client.getItemContainer(InventoryID.WORN), client::getItemDefinition)));
         }
-        if (config.quests())
+        if (request.feeds.contains(Progress.QUESTS))
         {
-            files.add(request.index == QUESTS.length ? readProgress(request, () -> Snapshot.quests(true, allowed, name, time,
+            files.put(Progress.QUESTS, request.index == QUESTS.length ? readProgress(request, () -> Snapshot.quests(true, allowed, name, time,
                 quest -> request.states[quest.ordinal()], id -> source(active, client).getVarbitValue(id))) : null);
         }
         if (!valid(request) || files.isEmpty() || !writing.compareAndSet(false, true))
@@ -742,15 +817,17 @@ public final class XpRatePlugin extends Plugin
         }
     }
 
-    private void writeProgress(ProgressRequest request, List<Snapshot> files)
+    private void writeProgress(ProgressRequest request, Map<Progress, Snapshot> files)
     {
         int count = 0;
         try
         {
-            for (Snapshot file : files)
+            for (Map.Entry<Progress, Snapshot> entry : files.entrySet())
             {
+                Snapshot file = entry.getValue();
                 if (file != null && save(file, () -> valid(request)))
                 {
+                    progressSaves.put(entry.getKey(), clock.getAsLong());
                     count++;
                 }
             }
@@ -803,22 +880,30 @@ public final class XpRatePlugin extends Plugin
         return area == mapEpoch.get() && clock.getAsLong() - pressed <= REQUEST_LIMIT;
     }
 
-    private void requestMap(long token, long area, long pressed)
+    private void manualFeedback(boolean manual, String message)
     {
-        if (!running || token != generation.get() || !config.location()
-            || Keybind.NOT_SET.equals(mapBinding) || client.getGameState() != GameState.LOGGED_IN
-            || !distinctKey(mapBinding))
+        if (manual)
+        {
+            feedback(message);
+        }
+    }
+
+    private void requestMap(long token, long area, long pressed, boolean manual)
+    {
+        if (!activeGeneration(token) || !config.location() || (!manual && !config.autoMap())
+            || client.getGameState() != GameState.LOGGED_IN
+            || (manual && (Keybind.NOT_SET.equals(mapBinding) || !distinctKey(mapBinding))))
         {
             return;
         }
         if (!currentMap(area, pressed))
         {
-            feedback("Map request expired. Try again in a safe area.");
+            manualFeedback(manual, "Map request expired. Try again in a safe area.");
             return;
         }
         if (savingMap.get() || !position.due(clock.getAsLong()))
         {
-            feedback("Map export is limited to one save per minute.");
+            manualFeedback(manual, "Map export is limited to one save per minute.");
             return;
         }
         String allowed = config.character();
@@ -830,7 +915,7 @@ public final class XpRatePlugin extends Plugin
         }
         if (!Snapshot.permitted(true, allowed, current))
         {
-            feedback("Set Character name to the active character before exporting.");
+            manualFeedback(manual, "Set Character name to the active character before exporting.");
             return;
         }
         BooleanSupplier active = () -> activeGeneration(token) && currentMap(area, pressed);
@@ -841,10 +926,10 @@ public final class XpRatePlugin extends Plugin
         }
         if (point == null)
         {
-            feedback("Use the surface on a normal world outside PvP, the Wilderness and instances.");
+            manualFeedback(manual, "Use the surface on a normal world outside PvP, the Wilderness and instances.");
             return;
         }
-        saveManual(position, point, token, savingMap, () -> currentMap(area, pressed),
+        saveExtra(manual, position, point, token, savingMap, () -> currentMap(area, pressed),
             "Map position saved locally to location.json.", "Map save cancelled or failed. Try again later.");
     }
 
@@ -855,11 +940,11 @@ public final class XpRatePlugin extends Plugin
 
     // Runs on the client thread. A keypress made outside an open, settled
     // bank must never be deferred to the next bank or a later account.
-    private void requestBank(long token, long bankToken, long pressed, boolean ready)
+    private void requestBank(long token, long bankToken, long pressed, boolean ready, boolean manual)
     {
-        if (!running || token != generation.get() || !config.bank()
-            || Keybind.NOT_SET.equals(bankBinding) || client.getGameState() != GameState.LOGGED_IN
-            || !distinctKey(bankBinding))
+        if (!activeGeneration(token) || !config.bank() || (!manual && !config.autoBank())
+            || client.getGameState() != GameState.LOGGED_IN
+            || (manual && (Keybind.NOT_SET.equals(bankBinding) || !distinctKey(bankBinding))))
         {
             return;
         }
@@ -870,17 +955,17 @@ public final class XpRatePlugin extends Plugin
         }
         if (world == null || !REGULAR.containsAll(world))
         {
-            feedback("Use a regular character world for bank exports.");
+            manualFeedback(manual, "Use a regular character world for bank exports.");
             return;
         }
         if (!ready || !currentBank(bankToken, pressed))
         {
-            feedback("Open the normal bank, wait for it to settle and press the hotkey again.");
+            manualFeedback(manual, "Open the normal bank, wait for it to settle and press the hotkey again.");
             return;
         }
         if (savingBank.get() || !stock.due(clock.getAsLong()))
         {
-            feedback("Bank export is limited to one save per minute.");
+            manualFeedback(manual, "Bank export is limited to one save per minute.");
             return;
         }
         String allowed = config.character();
@@ -892,7 +977,7 @@ public final class XpRatePlugin extends Plugin
         }
         if (!Snapshot.permitted(true, allowed, current))
         {
-            feedback("Set Character name to the active character before exporting.");
+            manualFeedback(manual, "Set Character name to the active character before exporting.");
             return;
         }
         BooleanSupplier active = () -> activeGeneration(token) && currentBank(bankToken, pressed);
@@ -904,14 +989,14 @@ public final class XpRatePlugin extends Plugin
         }
         if (bank == null)
         {
-            feedback("Could not verify the complete bank. Return to the normal bank view and try again.");
+            manualFeedback(manual, "Could not verify the complete bank. Return to the normal bank view and try again.");
             return;
         }
-        saveManual(stock, bank, token, savingBank, () -> currentBank(bankToken, pressed),
+        saveExtra(manual, stock, bank, token, savingBank, () -> currentBank(bankToken, pressed),
             "Bank saved locally to bank.json.", "Bank save cancelled or failed. Keep the bank open and check folder permissions.");
     }
 
-    private void saveManual(Export output, Snapshot data, long token, AtomicBoolean busy,
+    private void saveExtra(boolean manual, Export output, Snapshot data, long token, AtomicBoolean busy,
                             BooleanSupplier valid, String success, String failure)
     {
         if (!activeGeneration(token) || !valid.getAsBoolean())
@@ -932,6 +1017,10 @@ public final class XpRatePlugin extends Plugin
                 {
                     busy.set(false);
                 }
+                if (!manual)
+                {
+                    return;
+                }
                 clientThread.invokeLater(() ->
                 {
                     if (running && token == generation.get() && client.getGameState() == GameState.LOGGED_IN)
@@ -944,7 +1033,7 @@ public final class XpRatePlugin extends Plugin
         catch (RejectedExecutionException ignored)
         {
             busy.set(false);
-            feedback(failure);
+            manualFeedback(manual, failure);
         }
     }
 
@@ -967,10 +1056,18 @@ public final class XpRatePlugin extends Plugin
         }
     }
 
-    // Manual bank and location exports have independent cooldowns.
+    // Each bank/map stream has its own monotonic save time. The client-thread
+    // attempt limit also bounds failed captures. Never reset these on a hop,
+    // profile toggle, widget rebuild, interrupted write or settings change.
     private final class Export
     {
         private volatile Long last;
+        private Long attempted;
+
+        private boolean canAttempt(long now, long interval, long retry)
+        {
+            return (last == null || now - last >= interval) && (attempted == null || now - attempted >= retry);
+        }
 
         private boolean due(long now)
         {

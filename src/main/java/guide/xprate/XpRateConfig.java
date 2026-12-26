@@ -57,7 +57,7 @@ public interface XpRateConfig extends Config
     @ConfigItem(
         keyName = "bank",
         name = "Allow bank export",
-        description = "Permit a local copy of the normal bank only when you press the bank export hotkey.",
+        description = "Allow a local copy of the open bank by shortcut or with the separate automatic bank option.",
         warning = "This saves all bank item IDs, names and quantities with your display name.\n"
             + "Turning off this export leaves the last file on disk.",
         position = 4
@@ -116,7 +116,7 @@ public interface XpRateConfig extends Config
     @ConfigItem(
         keyName = "location",
         name = "Allow map export",
-        description = "Save a single surface map position only when you press the map export hotkey.",
+        description = "Allow one local surface position by shortcut or with the separate automatic map option.",
         warning = "This saves one exact map tile, your display name and the time of export.\n"
             + "Keep the file private. Turning off this export leaves the last file on disk.",
         position = 9
@@ -135,5 +135,44 @@ public interface XpRateConfig extends Config
     default Keybind locationHotkey()
     {
         return Keybind.NOT_SET;
+    }
+
+    @ConfigItem(
+        keyName = "autoProgress",
+        name = "Start progress automatically",
+        description = "Save selected progress after 10 seconds on the matching character, then at most hourly. Excludes bank and map.",
+        warning = "This starts local progress snapshots shortly after login instead of waiting an hour.\n"
+            + "Only enabled progress exports are included. Each file contains your display name.",
+        position = 11
+    )
+    default boolean autoProgress()
+    {
+        return false;
+    }
+
+    @ConfigItem(
+        keyName = "autoBank",
+        name = "Automatic bank snapshots",
+        description = "Also requires Allow bank export. Save when the normal bank is open and settled, at most hourly.",
+        warning = "Save your full ordinary bank with item names, IDs, quantities and display name automatically.\n"
+            + "The last local file remains after you turn this off. Keep it private.",
+        position = 12
+    )
+    default boolean autoBank()
+    {
+        return false;
+    }
+
+    @ConfigItem(
+        keyName = "autoMap",
+        name = "Automatic map snapshots",
+        description = "Also requires Allow map export. Save one eligible ground-level tile at most every 90 seconds.",
+        warning = "Save your exact tile, time and display name locally every 90 seconds when eligible.\n"
+            + "Anyone with file access can observe changes. The last file remains after you turn this off.",
+        position = 13
+    )
+    default boolean autoMap()
+    {
+        return false;
     }
 }

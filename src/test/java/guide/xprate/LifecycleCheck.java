@@ -64,6 +64,7 @@ final class LifecycleCheck implements XpRateConfig
     private String feedback = "";
     private boolean bank, session, hidden, rates, membership;
     private boolean equipment, quests, location;
+    private boolean autoProgress, autoBank, autoMap;
     private boolean equipped = true;
     private boolean ardougne = true;
     private boolean instance, wilderness, pvp;
@@ -88,6 +89,7 @@ final class LifecycleCheck implements XpRateConfig
     });
     private Keybind hotkey = Keybind.NOT_SET;
     private int used = 3;
+    private int runes = 100;
     private int tab;
     private int money = 1000;
     private int xp = 2000;
@@ -96,6 +98,9 @@ final class LifecycleCheck implements XpRateConfig
     private long now;
     private GameState state = GameState.LOGGED_IN;
 
+    @Override public boolean autoProgress() { return autoProgress; }
+    @Override public boolean autoBank() { return autoBank; }
+    @Override public boolean autoMap() { return autoMap; }
     @Override public boolean enabled() { return rates; }
     @Override public boolean membership() { return membership; }
     @Override public boolean equipment() { return equipment; }
@@ -226,7 +231,7 @@ final class LifecycleCheck implements XpRateConfig
                 {
                     check(bank && !hidden && tab != 15 && character().equals(player));
                     bankReads++;
-                    return AdventureCheck.container(new Item(561, 100), new Item(14440, 1), new Item(1333, 1));
+                    return AdventureCheck.container(new Item(561, runes), new Item(14440, 1), new Item(1333, 1));
                 }
                 check(session && (Integer) args[0] == InventoryID.INV);
                 return AdventureCheck.coins(money);
@@ -332,7 +337,7 @@ final class LifecycleCheck implements XpRateConfig
         return new JsonParser().parse(Files.readString(target)).getAsJsonObject();
     }
 
-    private void start()
+    private void initialize()
     {
         check(!Files.exists(folder));
         plugin.clock = () -> now;
@@ -363,6 +368,11 @@ final class LifecycleCheck implements XpRateConfig
         plugin.startUp();
         check(plugin.getName().equals("Basecamp Companion"));
         events.register(plugin);
+    }
+
+    private void start()
+    {
+        initialize();
         ticks(2);
         check(jobs.isEmpty() && !key(KeyEvent.KEY_PRESSED));
     }
@@ -1009,6 +1019,372 @@ final class LifecycleCheck implements XpRateConfig
         System.out.println("Passed mid-read revocation for XP, session, bank, map, equipment and diary data.");
     }
 
+    // Optional manual saves must also start each automatic cooldown.
+    private void mixedChecks() throws Exception
+    {
+        bank = equipment = location = true;
+        progressKey = SAVE;
+        change("equipment");
+        request();
+        finish();
+        progressKey = Keybind.NOT_SET;
+        hotkey = SAVE;
+        change("bankHotkey");
+        openBank();
+        request();
+        finish();
+        hotkey = Keybind.NOT_SET;
+        mapKey = SAVE;
+        change("locationHotkey");
+        request();
+        finish();
+        mapKey = Keybind.NOT_SET;
+        autoProgress = autoBank = autoMap = true;
+        change("autoProgress");
+        change("autoBank");
+        change("autoMap");
+        openBank();
+        ticks(147);
+        check(jobs.isEmpty() && positionReads == 1);
+        location = false;
+        change("location");
+        ticks(5848);
+        check(jobs.isEmpty() && wornReads == 1 && bankReads == 1);
+        endAutomatic();
+    }
+
+    private static final String[] EXPORTS = {
+        "xp-rate", "membership", "equipment", "quests", "session", "bank", "location"
+    };
+
+    // No synthetic keyboard events in this path. Exercise the real subscriber,
+    // delayed executor and RuneLite-managed directory with a simulated clock.
+    private void startAutomatic()
+    {
+        check(progressKey == Keybind.NOT_SET && hotkey == Keybind.NOT_SET && mapKey == Keybind.NOT_SET);
+        initialize();
+        events.post(new PluginChanged(new XpTrackerPlugin(), true));
+    }
+
+    private void flushAutomatic(int expectedJobs)
+    {
+        check(jobs.size() == expectedJobs);
+        while (!jobs.isEmpty())
+        {
+            jobs.remove().run();
+        }
+        check(callbacks.isEmpty() && feedback.isEmpty());
+    }
+
+    private void assertFiles(boolean progress, boolean stock, boolean map)
+    {
+        for (int i = 0; i < EXPORTS.length; i++)
+        {
+            boolean expected = i < 5 ? progress : i == 5 ? stock : map;
+            check(Files.isRegularFile(folder.resolve(EXPORTS[i] + ".json")) == expected);
+        }
+    }
+
+    private void endAutomatic() throws Exception
+    {
+        plugin.shutDown();
+        events.unregister(plugin);
+        for (String name : EXPORTS)
+        {
+            Files.deleteIfExists(folder.resolve(name + ".json"));
+        }
+        Files.deleteIfExists(folder); // Unexpected history or temporary files fail the test.
+    }
+
+    private void independentMapSetting() throws Exception
+    {
+        equipment = true; // Existing hourly progress, no early save or map consent.
+        startAutomatic();
+        ticks(5901); // 59 minutes after the first matching tick.
+        autoMap = true;
+        change("autoMap");
+        ticks(99);
+        check(jobs.isEmpty() && wornReads == 0);
+        ticks(1);
+        flushAutomatic(1);
+        check(wornReads == 1 && positionReads == 0);
+        check(Files.isRegularFile(folder.resolve("equipment.json")));
+        endAutomatic();
+    }
+
+    private void returnFromPotionStorage() throws Exception
+    {
+        bank = autoBank = true;
+        tab = 15;
+        startAutomatic();
+        openBank();
+        check(jobs.isEmpty() && bankReads == 0);
+        tab = 0;
+        VarbitChanged changed = new VarbitChanged();
+        changed.setVarbitId(VarbitID.BANK_CURRENTTAB);
+        events.post(changed);
+        ticks(1);
+        check(jobs.isEmpty() && bankReads == 0);
+        ticks(1); // Potion storage must not spend the normal bank's retry allowance.
+        flushAutomatic(1);
+        check(bankReads == 1);
+        assertFiles(false, true, false);
+        endAutomatic();
+    }
+
+    private void checkProgressTimes(Instant xpTime, Instant otherTime) throws Exception
+    {
+        for (int i = 0; i < 5; i++)
+        {
+            Path file = folder.resolve(EXPORTS[i] + ".json");
+            Instant expected = i == 0 ? xpTime : otherTime;
+            if (expected == null)
+            {
+                check(!Files.exists(file));
+            }
+            else
+            {
+                check(Instant.parse(read(file).get("exported_at").getAsString()).equals(expected));
+            }
+        }
+    }
+
+    private void missingProgressFile(boolean lateOptIn) throws Exception
+    {
+        autoProgress = membership = equipment = quests = session = true;
+        rates = unavailableTracker = !lateOptIn;
+        startAutomatic();
+        ticks(18);
+        frames();
+        flushAutomatic(1);
+        Instant first = plugin.utc.get();
+        checkProgressTimes(null, first);
+        unavailableTracker = false;
+        if (lateOptIn)
+        {
+            rates = true;
+            change("enabled");
+        }
+        ticks(99);
+        frames();
+        check(jobs.isEmpty());
+        ticks(1);
+        frames();
+        flushAutomatic(1);
+        Instant retry = plugin.utc.get();
+        checkProgressTimes(retry, first);
+        check(wornReads == 1 && questReads == Quest.values().length);
+
+        // A later XP save cannot postpone or duplicate the four original saves.
+        ticks(5899);
+        frames();
+        check(jobs.isEmpty());
+        ticks(1);
+        frames();
+        flushAutomatic(1);
+        Instant hourly = plugin.utc.get();
+        checkProgressTimes(retry, hourly);
+        ticks(99);
+        frames();
+        check(jobs.isEmpty());
+        ticks(1);
+        frames();
+        flushAutomatic(1);
+        checkProgressTimes(plugin.utc.get(), hourly);
+        check(wornReads == 2 && questReads == 2 * Quest.values().length);
+        endAutomatic();
+    }
+
+    private void selections(int mask) throws Exception
+    {
+        rates = membership = equipment = quests = session = bank = location = true;
+        autoProgress = (mask & 1) != 0;
+        autoBank = (mask & 2) != 0;
+        autoMap = (mask & 4) != 0;
+        startAutomatic();
+        ticks(16);
+        events.post(new ScriptPostFired(ScriptID.BANKMAIN_FINISHBUILDING));
+        ticks(1); // 9.6 seconds after first matching tick, and only one stable bank tick.
+        frames();
+        check(jobs.isEmpty() && wornReads == 0 && questReads == 0 && bankReads == 0 && positionReads == 0);
+        ticks(1);
+        frames();
+        flushAutomatic(Integer.bitCount(mask));
+        assertFiles(autoProgress, autoBank, autoMap);
+        check(wornReads == (autoProgress ? 1 : 0) && questReads == (autoProgress ? Quest.values().length : 0));
+        check(bankReads == (autoBank ? 1 : 0) && positionReads == (autoMap ? 1 : 0));
+        if (mask == 7)
+        {
+            for (String name : EXPORTS)
+            {
+                JsonObject file = read(folder.resolve(name + ".json"));
+                check(file.get("account_name").getAsString().equals(player));
+                check(Instant.parse(file.get("exported_at").getAsString()).equals(plugin.utc.get()));
+            }
+            check(read(folder.resolve("xp-rate.json")).getAsJsonObject("stats").getAsJsonObject("magic").get("xp_per_hour").getAsInt() == 500);
+            check(read(folder.resolve("membership.json")).get("members").getAsBoolean());
+            check(read(folder.resolve("equipment.json")).getAsJsonArray("equipment").size() == 1);
+            check(read(folder.resolve("quests.json")).getAsJsonArray("completed_diaries").size() == 1);
+            check(read(folder.resolve("session.json")).get("elapsed_seconds").getAsInt() == 10);
+            check(read(folder.resolve("bank.json")).getAsJsonArray("items").size() == 2);
+            check(read(folder.resolve("location.json")).get("x").getAsInt() == 3222);
+            xp += 400;
+            money += 25;
+            runes += 50;
+            equipped = ardougne = false;
+            point = new WorldPoint(3223, 3219, 0);
+            events.post(new ItemContainerChanged(InventoryID.BANK, AdventureCheck.container()));
+            // The map can refresh every 90 seconds. Progress and bank data
+            // cannot. Exercise every boundary in a complete simulated hour.
+            for (int interval = 1; interval <= 40; interval++)
+            {
+                ticks(149);
+                frames();
+                check(jobs.isEmpty() && bankReads == 1 && positionReads == interval && wornReads == 1);
+                ticks(1);
+                frames();
+                flushAutomatic(interval == 40 ? 3 : 1);
+            }
+            check(read(folder.resolve("xp-rate.json")).getAsJsonObject("stats").getAsJsonObject("magic").get("experience").getAsInt() == xp);
+            check(read(folder.resolve("equipment.json")).getAsJsonArray("equipment").size() == 0);
+            check(read(folder.resolve("quests.json")).getAsJsonArray("completed_diaries").size() == 0);
+            JsonObject elapsed = read(folder.resolve("session.json"));
+            check(elapsed.get("elapsed_seconds").getAsInt() == 3610 && elapsed.get("coins_delta").getAsInt() == 25);
+            check(read(folder.resolve("bank.json")).getAsJsonArray("items").get(0).getAsJsonObject().get("quantity").getAsInt() == runes);
+            check(read(folder.resolve("location.json")).get("x").getAsInt() == 3223);
+
+            state(GameState.HOPPING);
+            state(GameState.LOGGED_IN);
+            events.post(new ProfileChanged());
+            autoProgress = autoBank = autoMap = false;
+            change("autoBank");
+            autoProgress = autoBank = autoMap = true;
+            change("autoBank");
+            openBank();
+            ticks(147);
+            frames();
+            check(jobs.isEmpty() && bankReads == 2 && positionReads == 41 && wornReads == 2);
+            location = false;
+            change("location");
+            ticks(5850);
+            frames();
+            check(jobs.isEmpty() && bankReads == 2 && positionReads == 41 && wornReads == 2);
+        }
+        endAutomatic();
+    }
+
+    private void blockedAutomatic() throws Exception
+    {
+        autoProgress = autoMap = autoBank = true;
+        startAutomatic();
+        openBank();
+        ticks(6001);
+        frames();
+        check(playerReads == 0 && jobs.isEmpty()); // Enabling scheduling grants no data.
+        rates = membership = equipment = quests = session = location = bank = true;
+        allowed = "";
+        change("character");
+        openBank();
+        ticks(18);
+        player = "Other";
+        allowed = "Guide One";
+        change("character");
+        openBank();
+        ticks(6001);
+        player = allowed;
+        world = EnumSet.of(WorldType.SEASONAL);
+        openBank();
+        ticks(6001);
+        frames();
+        check(jobs.isEmpty() && bankReads == 0 && positionReads == 0 && wornReads == 0 && questReads == 0);
+        check(!Files.exists(folder));
+        endAutomatic();
+    }
+
+    private void sensitiveAutomatic() throws Exception
+    {
+        autoBank = bank = autoMap = location = true;
+        pvp = true;
+        startAutomatic();
+        ticks(18);
+        check(jobs.isEmpty() && positionReads == 0 && bankReads == 0);
+        pvp = false;
+        ticks(149);
+        check(jobs.isEmpty() && positionReads == 0);
+        ticks(1);
+        check(positionReads == 1 && jobs.size() == 1);
+        VarbitChanged wild = new VarbitChanged();
+        wild.setVarbitId(VarbitID.INSIDE_WILDERNESS);
+        wilderness = true;
+        events.post(wild);
+        flushAutomatic(1);
+        used = 4; // Mismatched occupied slot count rejects an incomplete bank.
+        openBank();
+        check(bankReads == 1 && jobs.isEmpty());
+        used = 3;
+        ticks(99);
+        check(bankReads == 1 && jobs.isEmpty());
+        ticks(1);
+        check(bankReads == 2 && jobs.size() == 1);
+        closeBank();
+        flushAutomatic(1);
+        ticks(100);
+        check(!Files.exists(folder) && bankReads == 2 && positionReads == 1);
+        tab = 15;
+        openBank();
+        ticks(100);
+        check(jobs.isEmpty() && bankReads == 2);
+        endAutomatic();
+    }
+
+    private void cancelAutomatic(String cause) throws Exception
+    {
+        rates = membership = equipment = quests = session = bank = location = true;
+        autoProgress = autoBank = autoMap = true;
+        startAutomatic();
+        ticks(16);
+        openBank();
+        frames();
+        switch (cause)
+        {
+            case "logout": state(GameState.LOGIN_SCREEN); break;
+            case "profile": events.post(new RuneScapeProfileChanged("before", "after")); break;
+            case "mismatch": player = "Other"; ticks(1); break;
+            case "timeout": now += TimeUnit.SECONDS.toNanos(6); break;
+            case "revocation":
+                autoProgress = autoBank = autoMap = false;
+                change("autoProgress");
+                change("autoBank");
+                change("autoMap");
+                autoProgress = autoBank = autoMap = true;
+                change("autoMap");
+                break;
+            default: throw new AssertionError(cause);
+        }
+        flushAutomatic(3);
+        check(!Files.exists(folder));
+        endAutomatic();
+    }
+
+    static void automatic() throws Exception
+    {
+        for (int mask = 0; mask < 8; mask++)
+        {
+            new LifecycleCheck().selections(mask);
+        }
+        new LifecycleCheck().independentMapSetting();
+        new LifecycleCheck().returnFromPotionStorage();
+        new LifecycleCheck().missingProgressFile(false);
+        new LifecycleCheck().missingProgressFile(true);
+        new LifecycleCheck().blockedAutomatic();
+        new LifecycleCheck().sensitiveAutomatic();
+        for (String cause : new String[]{"logout", "profile", "mismatch", "timeout", "revocation"})
+        {
+            new LifecycleCheck().cancelAutomatic(cause);
+        }
+        System.out.println("Passed all seven automatic exports, eight opt-in combinations, map and hourly caps, retries and cancellation.");
+    }
+
     static Snapshot[] examples(Instant time)
     {
         LifecycleCheck sample = new LifecycleCheck();
@@ -1054,5 +1430,8 @@ final class LifecycleCheck implements XpRateConfig
         LifecycleCheck failures = new LifecycleCheck();
         failures.start();
         failures.failureChecks();
+        LifecycleCheck mixed = new LifecycleCheck();
+        mixed.start();
+        mixed.mixedChecks();
     }
 }
