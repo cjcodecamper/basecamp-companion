@@ -63,7 +63,7 @@ import org.slf4j.LoggerFactory;
 @PluginDescriptor(
     name = "Basecamp Companion",
     internalName = "basecamp-companion",
-    description = "Save progress and bank data locally on a schedule and map pins by hotkey only.",
+    description = "Opt in to local progress and bank saves. Map pins require a hotkey.",
     tags = {"experience", "training", "export", "bank", "session", "equipment", "quests", "map"}
 )
 @PluginDependency(XpTrackerPlugin.class)
